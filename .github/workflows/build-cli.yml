@@ -72,7 +72,7 @@ jobs:
           [ -n "$dirs" ] || { echo "unsafe-pointer not found"; exit 1; }
           for dir in $dirs; do
             echo "rebuilding $dir for win32-$arch"
-            (cd "$dir" && npx --yes node-gyp@11 rebuild --target="$(node -p process.versions.node)")
+            (cd "$dir" && npx --yes node-gyp@13 rebuild --target="$(node -p process.versions.node)")
             cp "$dir/build/Release/node_unsafe_pointer.node" "$dir/prebuilds/win32-$arch/unsafe-pointer.node"
           done
 
