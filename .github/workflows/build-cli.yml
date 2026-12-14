@@ -57,7 +57,24 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        # Linux runner 上 pnpm hoisted 链接偶发 ENOENT rename（esbuild 临时目录），重试一次即可。
+        run: pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+
+      - name: Rebuild unsafe-pointer with Node delay-load hook (Windows)
+        # 修复原因：unsafe-pointer@0.2.0 的 Windows 预编译文件由 Zig 构建，直接按文件名导入 NODE.EXE，
+        # 缺少 node-gyp 的 win_delay_load_hook。SEA 进程名是 zcode-windows-*.exe，加载 TUI 时
+        # Windows 会按搜索路径找到系统 PATH 中的 node.exe 并载入第二份 Node 运行时，调用 N-API 时
+        # 访问冲突（0xC0000005）。用 node-gyp 从包内自带源码重编，导入会重定向到当前进程。
+        if: runner.os == 'Windows'
+        run: |
+          arch=${{ matrix.target == 'win-arm64' && 'arm64' || 'x64' }}
+          dirs=$(find node_modules apps -maxdepth 7 -type d -name unsafe-pointer -path '*node_modules*' 2>/dev/null | sort -u)
+          [ -n "$dirs" ] || { echo "unsafe-pointer not found"; exit 1; }
+          for dir in $dirs; do
+            echo "rebuilding $dir for win32-$arch"
+            (cd "$dir" && npx --yes node-gyp@11 rebuild --target="$(node -p process.versions.node)")
+            cp "$dir/build/Release/node_unsafe_pointer.node" "$dir/prebuilds/win32-$arch/unsafe-pointer.node"
+          done
 
       - name: Build CLI and workspace dependencies
         run: pnpm build:sea:prepare
@@ -74,6 +91,13 @@ jobs:
           ./${{ matrix.bin }} --version
           ./${{ matrix.bin }} doctor --json
           ./${{ matrix.bin }} plugins list --json > /dev/null && echo "plugins list ok"
+          # TUI 回归：PATH 中有 setup-node 的 node.exe，无 TTY 时应正常报错退出（码 1），
+          # 而不是在加载 opentui 原生模块时崩溃。
+          set +e
+          ./${{ matrix.bin }} < /dev/null > tui.out 2>&1; code=$?
+          set -e
+          cat tui.out; echo "tui exit=$code"
+          [ "$code" = 1 ] && grep -q "interactive terminal" tui.out
 
       - name: Checksum
         working-directory: apps/zcode-cli/packages/cli/dist
