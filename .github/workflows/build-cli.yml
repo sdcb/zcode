@@ -1,0 +1,106 @@
+name: Build ZCode CLI (SEA)
+
+# 只构建 Agent CLI 的单文件可执行产物（SEA），不构建 Electron 桌面端。
+# 每个目标在原生 runner 上构建，build-sea.mjs 会对宿主目标执行冒烟测试。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-cli-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 选用 config/provider/zcode-builtin.json（正式环境）而不是 test 配置。
+  ZCODE_ENV: production
+  # CLI 不需要 Electron 二进制和 git hooks。
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+  HUSKY: "0"
+  NODE_OPTIONS: --max-old-space-size=8192
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: win-x64, runner: windows-latest, bin: zcode-windows-x64.exe }
+          - { target: win-arm64, runner: windows-11-arm, bin: zcode-windows-arm64.exe }
+          - { target: linux-x64, runner: ubuntu-latest, bin: zcode-linux-x64 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, bin: zcode-linux-arm64 }
+          - { target: darwin-arm64, runner: macos-latest, bin: zcode-darwin-arm64 }
+          - { target: darwin-x64, runner: macos-15-intel, bin: zcode-darwin-x64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Configure git line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # SEA 内嵌的 Node 版本 = 构建时 process.versions.node，按 mise.toml 固定。
+          node-version: 24.14.0
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build CLI and workspace dependencies
+        run: pnpm build:sea:prepare
+
+      - name: Build SEA executable
+        working-directory: apps/zcode-cli/packages/cli
+        run: node scripts/build-sea.mjs --target ${{ matrix.target }}
+
+      - name: Smoke test
+        working-directory: apps/zcode-cli/packages/cli/dist
+        env:
+          ZCODE_DATA_BASE_DIR: ${{ runner.temp }}/zcode-smoke
+        run: |
+          ./${{ matrix.bin }} --version
+          ./${{ matrix.bin }} doctor --json
+          ./${{ matrix.bin }} plugins list --json > /dev/null && echo "plugins list ok"
+
+      - name: Checksum
+        working-directory: apps/zcode-cli/packages/cli/dist
+        run: |
+          if command -v sha256sum >/dev/null; then sha256sum ${{ matrix.bin }} > ${{ matrix.bin }}.sha256
+          else shasum -a 256 ${{ matrix.bin }} > ${{ matrix.bin }}.sha256; fi
+          cat ${{ matrix.bin }}.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.bin }}
+          path: |
+            apps/zcode-cli/packages/cli/dist/${{ matrix.bin }}
+            apps/zcode-cli/packages/cli/dist/${{ matrix.bin }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
